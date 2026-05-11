@@ -1,0 +1,15 @@
+{
+  "params_file": "selected_params.txt",
+  "ks": null,
+  "lengths": null,
+  "num_sequences": null,
+  "use_cartesian": false,
+  "trials": 1,
+  "eval_qubits": "3",
+  "grover_iters": "0,1,2",
+  "seed": 12345,
+  "output_dir": "qsharp_estimate_selected_out",
+  "run_estimate": true,
+  "target_profile": "Base",
+  "estimator_params_json": null
+}

@@ -1,0 +1,28 @@
+{
+  "ks": [
+    2,
+    3
+  ],
+  "lengths": [
+    5,
+    8
+  ],
+  "num_sequences": [
+    3,
+    4
+  ],
+  "params_file": "selected_params.txt",
+  "use_cartesian": false,
+  "trials": 5,
+  "seed": 12345,
+  "eval_qubits": 3,
+  "max_grover_iters": 120,
+  "max_calls": null,
+  "lambda_growth": 1.2,
+  "initial_mode": "nonoptimal",
+  "keep_going_on_measurement_error": false,
+  "quiet_library": true,
+  "warmup": false,
+  "flush_every_trial": false,
+  "output_dir": "qsharp_correctness_first_optimal_out"
+}

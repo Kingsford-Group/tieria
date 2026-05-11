@@ -4,8 +4,6 @@ namespace Nadleeh {
     import Std.Diagnostics.*;
     import Std.Math.*;
     import Std.Measurement.*;
-    import Std.StatePreparation.*;
-
 
     function CeilLog2Positive(n : Int) : Int {
         let target = if n <= 1 { 2 } else { n };
@@ -18,27 +16,12 @@ namespace Nadleeh {
         bits
     }
 
-    // Returns the number of bits needed to index into an array of the given size, assuming the size is a power of two.
-    // Fails if the size is not a positive power of two.
-    // Input should already be padded to a power of two.
-    // Classical computation.
-    function ExactLog2PowerOfTwo(size : Int) : Int {
-        if size <= 0 {
-            fail "State vectors must have positive length.";
+    function BitAtFromMsb(value : Int, posFromMsb : Int, width : Int) : Int {
+        if width <= 0 {
+            return 0;
         }
-
-        mutable bits = 0;
-        mutable current = 1;
-        while current < size {
-            set bits += 1;
-            set current *= 2;
-        }
-
-        if current != size {
-            fail "State vectors must have a power-of-two length.";
-        }
-
-        bits
+        let divisor = 1 <<< (width - 1 - posFromMsb);
+        return (value / divisor) % 2;
     }
 
     operation ApplyPhaseOnIntState(numberState : Int, register : Qubit[]) : Unit is Adj + Ctl {
@@ -54,24 +37,132 @@ namespace Nadleeh {
         ApplyPhaseOnIntState(0, register);
     }
 
-    operation ApplySequenceIndexPreparation(
-        sequenceStates : Double[][],
-        seqIndex : Qubit[],
-        data : Qubit[]
-    ) : Unit is Adj + Ctl {
-        // Use sequence index (seqIndex) to prepare the corresponding sequence state in the data register.
-        for s in 0 .. Length(sequenceStates) - 1 {
-            let prep = PreparePureStateD(sequenceStates[s], _);
-            ApplyControlledOnInt(s, prep, seqIndex, data);
+    operation ApplyHadamards(register : Qubit[]) : Unit is Adj + Ctl {
+        for q in register {
+            H(q);
         }
     }
 
-    operation ApplyUniformSequenceIndexPreparation(
-        indexAmplitudes : Double[],
+    operation ApplyUniformPrefixIndexPreparation(
+        numItems : Int,
         indexReg : Qubit[]
     ) : Unit is Adj + Ctl {
-        // Input indexAmplitudes should be uniform over the number of sequences.
-        PreparePureStateD(indexAmplitudes, indexReg);
+        let width = Length(indexReg);
+        if width == 0 {
+            if numItems != 1 {
+                fail "A zero-qubit prefix register can represent only one item.";
+            }
+        } else {
+            let capacity = 1 <<< width;
+            if numItems <= 0 or numItems > capacity {
+                fail "Invalid prefix-uniform state size for the given register width.";
+            }
+
+            if numItems == capacity {
+                ApplyHadamards(indexReg);
+            } elif width == 1 {
+                // numItems must be 1 here, so the desired state is |0>.
+                let _noOp = numItems;
+            } else {
+                let half = 1 <<< (width - 1);
+                let lower = indexReg[0 .. width - 2];
+                let msb = indexReg[width - 1];
+
+                if numItems <= half {
+                    ApplyUniformPrefixIndexPreparation(numItems, lower);
+                } else {
+                    let rightCount = numItems - half;
+                    let probRight = IntAsDouble(rightCount) / IntAsDouble(numItems);
+                    let theta = 2.0 * ArcSin(Sqrt(probRight));
+
+                    Ry(theta, msb);
+
+                    // On the left branch, all lower-bits states are valid, so
+                    // Hadamards prepare a full uniform state over the lower register.
+                    within {
+                        X(msb);
+                    } apply {
+                        Controlled ApplyHadamards([msb], lower);
+                    }
+
+                    // On the right branch, only the first rightCount lower states
+                    // are valid, so recurse on the lower register.
+                    Controlled ApplyUniformPrefixIndexPreparation([msb], (rightCount, lower));
+                }
+            }
+        }
+    }
+
+    operation ApplyRyControlledOnPrefix(
+        prefix : Int,
+        prefixLen : Int,
+        targetBitFromMsb : Int,
+        theta : Double,
+        data : Qubit[]
+    ) : Unit is Adj + Ctl {
+        let n = Length(data);
+        let target = data[n - 1 - targetBitFromMsb];
+
+        within {
+            if prefixLen > 0 {
+                for pos in 0 .. prefixLen - 1 {
+                    let bit = BitAtFromMsb(prefix, pos, prefixLen);
+                    if bit == 0 {
+                        X(data[n - 1 - pos]);
+                    }
+                }
+            }
+        } apply {
+            if prefixLen == 0 {
+                Ry(theta, target);
+            } else {
+                Controlled Ry(data[n - prefixLen .. n - 1], (theta, target));
+            }
+        }
+    }
+
+    operation PrepareSparseStateFromSchedule(
+        prefixLens : Int[],
+        prefixes : Int[],
+        targetBitsFromMsb : Int[],
+        angles : Double[],
+        data : Qubit[]
+    ) : Unit is Adj + Ctl {
+        if Length(prefixLens) != Length(prefixes) or
+           Length(prefixLens) != Length(targetBitsFromMsb) or
+           Length(prefixLens) != Length(angles) {
+            fail "Sparse preparation schedule arrays must have the same length.";
+        }
+
+        for r in 0 .. Length(angles) - 1 {
+            ApplyRyControlledOnPrefix(
+                prefixes[r],
+                prefixLens[r],
+                targetBitsFromMsb[r],
+                angles[r],
+                data
+            );
+        }
+    }
+
+    operation ApplySparseSequenceIndexPreparation(
+        prefixLensAll : Int[][],
+        prefixesAll : Int[][],
+        targetBitsAll : Int[][],
+        anglesAll : Double[][],
+        seqIndex : Qubit[],
+        data : Qubit[]
+    ) : Unit is Adj + Ctl {
+        for s in 0 .. Length(anglesAll) - 1 {
+            let prep = PrepareSparseStateFromSchedule(
+                prefixLensAll[s],
+                prefixesAll[s],
+                targetBitsAll[s],
+                anglesAll[s],
+                _
+            );
+            ApplyControlledOnInt(s, prep, seqIndex, data);
+        }
     }
 
     operation ApplyLessThanFlag(
@@ -86,25 +177,19 @@ namespace Nadleeh {
 
         use eqPrefix = Qubit[n + 1];
         within {
-            // eqPrefix[k] means: all bits more significant than k are equal.
-            // The input registers are little-endian, so the most significant bit is n - 1.
             X(eqPrefix[n]);
 
             for k in n - 1 .. -1 .. 0 {
-                // Case original left[k] = 0 and right[k] = 0.
                 X(left[k]);
                 X(right[k]);
                 Controlled X([eqPrefix[k + 1], left[k], right[k]], eqPrefix[k]);
                 X(right[k]);
                 X(left[k]);
 
-                // Case original left[k] = 1 and right[k] = 1.
                 Controlled X([eqPrefix[k + 1], left[k], right[k]], eqPrefix[k]);
             }
         } apply {
             for k in n - 1 .. -1 .. 0 {
-                // If the more significant prefix is equal and the first differing bit
-                // has left[k] = 0, right[k] = 1, then left < right.
                 X(left[k]);
                 Controlled X([eqPrefix[k + 1], left[k], right[k]], less);
                 X(left[k]);
@@ -113,15 +198,18 @@ namespace Nadleeh {
     }
 
     operation ApplyIndexedOverlapA(
-        sequenceStates : Double[][],
+        prefixLensAll : Int[][],
+        prefixesAll : Int[][],
+        targetBitsAll : Int[][],
+        anglesAll : Double[][],
         iReg : Qubit[],
         jReg : Qubit[],
         good : Qubit,
         a : Qubit[],
         b : Qubit[]
     ) : Unit is Adj + Ctl {
-        ApplySequenceIndexPreparation(sequenceStates, iReg, a);
-        ApplySequenceIndexPreparation(sequenceStates, jReg, b);
+        ApplySparseSequenceIndexPreparation(prefixLensAll, prefixesAll, targetBitsAll, anglesAll, iReg, a);
+        ApplySparseSequenceIndexPreparation(prefixLensAll, prefixesAll, targetBitsAll, anglesAll, jReg, b);
 
         H(good);
         for idx in 0 .. Length(a) - 1 {
@@ -133,7 +221,10 @@ namespace Nadleeh {
     }
 
     operation ApplyIndexedQ(
-        sequenceStates : Double[][],
+        prefixLensAll : Int[][],
+        prefixesAll : Int[][],
+        targetBitsAll : Int[][],
+        anglesAll : Double[][],
         iReg : Qubit[],
         jReg : Qubit[],
         good : Qubit,
@@ -146,11 +237,9 @@ namespace Nadleeh {
             Z(good);
         }
 
-        within {
-            Adjoint ApplyIndexedOverlapA(sequenceStates, iReg, jReg, good, a, b);
-        } apply {
-            PhaseFlipOnAllZero([good] + a + b);    
-        }
+        Adjoint ApplyIndexedOverlapA(prefixLensAll, prefixesAll, targetBitsAll, anglesAll, iReg, jReg, good, a, b);
+        PhaseFlipOnAllZero([good] + a + b);
+        ApplyIndexedOverlapA(prefixLensAll, prefixesAll, targetBitsAll, anglesAll, iReg, jReg, good, a, b);
     }
 
     operation ApplyInverseQft(eval : Qubit[]) : Unit is Adj + Ctl {
@@ -174,7 +263,10 @@ namespace Nadleeh {
     }
 
     operation ApplyIndexedQaePhaseEstimation(
-        sequenceStates : Double[][],
+        prefixLensAll : Int[][],
+        prefixesAll : Int[][],
+        targetBitsAll : Int[][],
+        anglesAll : Double[][],
         eval : Qubit[],
         iReg : Qubit[],
         jReg : Qubit[],
@@ -182,7 +274,7 @@ namespace Nadleeh {
         a : Qubit[],
         b : Qubit[]
     ) : Unit is Adj + Ctl {
-        ApplyIndexedOverlapA(sequenceStates, iReg, jReg, good, a, b);
+        ApplyIndexedOverlapA(prefixLensAll, prefixesAll, targetBitsAll, anglesAll, iReg, jReg, good, a, b);
 
         for qubit in eval {
             H(qubit);
@@ -191,7 +283,7 @@ namespace Nadleeh {
         for k in 0 .. Length(eval) - 1 {
             let power = 1 <<< k;
             for _ in 1 .. power {
-                Controlled ApplyIndexedQ([eval[k]], (sequenceStates, iReg, jReg, good, a, b));
+                Controlled ApplyIndexedQ([eval[k]], (prefixLensAll, prefixesAll, targetBitsAll, anglesAll, iReg, jReg, good, a, b));
             }
         }
 
@@ -205,8 +297,6 @@ namespace Nadleeh {
         jReg : Qubit[],
         eval : Qubit[]
     ) : Unit is Adj {
-        // Mark the pairs (i, j) whose evaluation is in the legal band [yLow, yHigh] and i < j by applying a phase flip.
-        // This is used as the oracle in the Grover search over pairs of sequences.
         if yLow < 0 or yHigh < yLow {
             fail "Invalid QAE pass band.";
         }
@@ -222,8 +312,10 @@ namespace Nadleeh {
     }
 
     operation ApplyAllPairsIndexedPreparation(
-        indexAmplitudes : Double[],
-        sequenceStates : Double[][],
+        prefixLensAll : Int[][],
+        prefixesAll : Int[][],
+        targetBitsAll : Int[][],
+        anglesAll : Double[][],
         eval : Qubit[],
         pair : Qubit[],
         iReg : Qubit[],
@@ -232,17 +324,17 @@ namespace Nadleeh {
         a : Qubit[],
         b : Qubit[]
     ) : Unit is Adj + Ctl {
-        // Prepare the ordered rectangle R = {0, ..., N - 1} x {0, ..., N - 1}
-        // by two independent prefix-uniform index preparations. This replaces the
-        // previous full pair-state preparation over a length-O(N^2) amplitude vector.
-        ApplyUniformSequenceIndexPreparation(indexAmplitudes, iReg);
-        ApplyUniformSequenceIndexPreparation(indexAmplitudes, jReg);
-        ApplyIndexedQaePhaseEstimation(sequenceStates, eval, iReg, jReg, good, a, b);
+        let numSequences = Length(anglesAll);
+        ApplyUniformPrefixIndexPreparation(numSequences, iReg);
+        ApplyUniformPrefixIndexPreparation(numSequences, jReg);
+        ApplyIndexedQaePhaseEstimation(prefixLensAll, prefixesAll, targetBitsAll, anglesAll, eval, iReg, jReg, good, a, b);
     }
 
     operation ApplyOuterPreparedStateDiffusion(
-        indexAmplitudes : Double[],
-        sequenceStates : Double[][],
+        prefixLensAll : Int[][],
+        prefixesAll : Int[][],
+        targetBitsAll : Int[][],
+        anglesAll : Double[][],
         eval : Qubit[],
         pair : Qubit[],
         iReg : Qubit[],
@@ -252,15 +344,17 @@ namespace Nadleeh {
         b : Qubit[]
     ) : Unit is Adj + Ctl {
         within {
-            Adjoint ApplyAllPairsIndexedPreparation(indexAmplitudes, sequenceStates, eval, pair, iReg, jReg, good, a, b);
+            Adjoint ApplyAllPairsIndexedPreparation(prefixLensAll, prefixesAll, targetBitsAll, anglesAll, eval, pair, iReg, jReg, good, a, b);
         } apply {
             PhaseFlipOnAllZero(eval + pair + [good] + a + b);
         }
     }
 
     operation ApplyIndexedIJQaeGroverSearch(
-        indexAmplitudes : Double[],
-        sequenceStates : Double[][],
+        prefixLensAll : Int[][],
+        prefixesAll : Int[][],
+        targetBitsAll : Int[][],
+        anglesAll : Double[][],
         yLow : Int,
         yHigh : Int,
         groverIters : Int,
@@ -272,60 +366,49 @@ namespace Nadleeh {
         a : Qubit[],
         b : Qubit[]
     ) : Unit {
-        // Prepare the initial state as a superposition over all (i, j) pairs, with the evaluation of each pair stored in the eval register.
-        ApplyAllPairsIndexedPreparation(indexAmplitudes, sequenceStates, eval, pair, iReg, jReg, good, a, b); // Ha...
+        ApplyAllPairsIndexedPreparation(prefixLensAll, prefixesAll, targetBitsAll, anglesAll, eval, pair, iReg, jReg, good, a, b);
 
         if groverIters > 0 {
             for _ in 1 .. groverIters {
                 ApplyLegalEvalBandMarkingOracle(yLow, yHigh, iReg, jReg, eval);
-                ApplyOuterPreparedStateDiffusion(indexAmplitudes, sequenceStates, eval, pair, iReg, jReg, good, a, b);
+                ApplyOuterPreparedStateDiffusion(prefixLensAll, prefixesAll, targetBitsAll, anglesAll, eval, pair, iReg, jReg, good, a, b);
             }
         }
     }
 
-    function IndexRegisterWidth(indexAmplitudes : Double[]) : Int {
-        ExactLog2PowerOfTwo(Length(indexAmplitudes))
+
+    function SequenceRegisterWidth(anglesAll : Double[][]) : Int {
+        CeilLog2Positive(Length(anglesAll))
     }
 
-    function DataRegisterWidth(sequenceStates : Double[][]) : Int {
-        ExactLog2PowerOfTwo(Length(sequenceStates[0]))
-    }
-
-    function SequenceRegisterWidth(sequenceStates : Double[][]) : Int {
-        CeilLog2Positive(Length(sequenceStates))
-    }
-
-    operation MeasureIndexedIJAfterSearch(
-        indexAmplitudes : Double[],
-        sequenceStates : Double[][],
+    operation PrepareIndexedIJSearchState(
+        prefixLensAll : Int[][],
+        prefixesAll : Int[][],
+        targetBitsAll : Int[][],
+        anglesAll : Double[][],
+        dataQubits : Int,
         evalQubits : Int,
         yLow : Int,
         yHigh : Int,
         groverIters : Int
-    ) : Int {
-        // Measures the final state after the Grover search and returns the observed (i, j) pair index as an integer.
-        let indexBits = IndexRegisterWidth(indexAmplitudes); // resize (check)
-        let seqBits = SequenceRegisterWidth(sequenceStates); // resize (padding)
-        let pairBits = 2 * indexBits;
-        let dataBits = DataRegisterWidth(sequenceStates); // resize (check)
-
-        if indexBits != seqBits {
-            fail "The index amplitude register width must equal ceil(log2(numSequences)).";
-        }
+    ) : Unit {
+        let seqBits = SequenceRegisterWidth(anglesAll);
+        let pairBits = 2 * seqBits;
 
         use eval = Qubit[evalQubits];
         use pair = Qubit[pairBits];
         use good = Qubit();
-        use a = Qubit[dataBits];
-        use b = Qubit[dataBits];
+        use a = Qubit[dataQubits];
+        use b = Qubit[dataQubits];
 
-        // The pair register is structured as [iReg | jReg] which represents the superposition of all (i, j) pairs.
         let iReg = pair[0 .. seqBits - 1];
         let jReg = pair[seqBits .. pairBits - 1];
 
         ApplyIndexedIJQaeGroverSearch(
-            indexAmplitudes,
-            sequenceStates,
+            prefixLensAll,
+            prefixesAll,
+            targetBitsAll,
+            anglesAll,
             yLow,
             yHigh,
             groverIters,
@@ -337,7 +420,94 @@ namespace Nadleeh {
             a,
             b
         );
-        // DumpMachine(); // Output the full quantum state for debugging.
+
+        ResetAll(eval + pair + [good] + a + b);
+    }
+
+    operation DumpIndexedIJSearchState(
+        prefixLensAll : Int[][],
+        prefixesAll : Int[][],
+        targetBitsAll : Int[][],
+        anglesAll : Double[][],
+        dataQubits : Int,
+        evalQubits : Int,
+        yLow : Int,
+        yHigh : Int,
+        groverIters : Int
+    ) : Unit {
+        let seqBits = SequenceRegisterWidth(anglesAll);
+        let pairBits = 2 * seqBits;
+
+        use eval = Qubit[evalQubits];
+        use pair = Qubit[pairBits];
+        use good = Qubit();
+        use a = Qubit[dataQubits];
+        use b = Qubit[dataQubits];
+
+        let iReg = pair[0 .. seqBits - 1];
+        let jReg = pair[seqBits .. pairBits - 1];
+
+        ApplyIndexedIJQaeGroverSearch(
+            prefixLensAll,
+            prefixesAll,
+            targetBitsAll,
+            anglesAll,
+            yLow,
+            yHigh,
+            groverIters,
+            eval,
+            pair,
+            iReg,
+            jReg,
+            good,
+            a,
+            b
+        );
+
+        DumpMachine();
+        ResetAll(eval + pair + [good] + a + b);
+    }
+
+    operation MeasureIndexedIJAfterSearch(
+        prefixLensAll : Int[][],
+        prefixesAll : Int[][],
+        targetBitsAll : Int[][],
+        anglesAll : Double[][],
+        dataQubits : Int,
+        evalQubits : Int,
+        yLow : Int,
+        yHigh : Int,
+        groverIters : Int
+    ) : Int {
+        let seqBits = SequenceRegisterWidth(anglesAll);
+        let pairBits = 2 * seqBits;
+
+        use eval = Qubit[evalQubits];
+        use pair = Qubit[pairBits];
+        use good = Qubit();
+        use a = Qubit[dataQubits];
+        use b = Qubit[dataQubits];
+
+        let iReg = pair[0 .. seqBits - 1];
+        let jReg = pair[seqBits .. pairBits - 1];
+
+        ApplyIndexedIJQaeGroverSearch(
+            prefixLensAll,
+            prefixesAll,
+            targetBitsAll,
+            anglesAll,
+            yLow,
+            yHigh,
+            groverIters,
+            eval,
+            pair,
+            iReg,
+            jReg,
+            good,
+            a,
+            b
+        );
+
         let stateIndex = MeasureInteger(pair);
         ResetAll(pair + eval + [good] + a + b);
         stateIndex

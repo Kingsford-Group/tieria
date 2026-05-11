@@ -13,7 +13,6 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Dict, List, Optional, Sequence, Tuple
 
-import numpy as np
 
 
 Pair = Tuple[int, int]
@@ -47,7 +46,7 @@ def collect_observed_kmers(sequences: Sequence[str], k: int) -> List[str]:
             raise ValueError(f"Sequence length {len(seq)} is smaller than k={k}.")
         for i in range(len(seq) - k + 1):
             observed.add(seq[i : i + k])
-    basis = sorted(observed)
+    basis = list(observed)
     if not basis:
         raise ValueError("No observed k-mers found.")
     return basis
@@ -61,27 +60,6 @@ def ceil_log2(n: int) -> int:
     if n <= 1:
         return 1
     return math.ceil(math.log2(n))
-
-
-def bit_reverse(x: int, width: int) -> int:
-    out = 0
-    for bit in range(width):
-        out = (out << 1) | ((x >> bit) & 1)
-    return out
-
-
-def little_endian_amplitudes_for_prepare_pure_state(amps: np.ndarray) -> np.ndarray:
-    '''
-    Reorder amps todo why need
-    '''
-    amps = np.asarray(amps, dtype=float)
-    width = ceil_log2(len(amps))
-    if len(amps) != 1 << width:
-        raise ValueError("Amplitude vector length must be a power of two.")
-    out = np.zeros_like(amps)
-    for little_endian_index, amp in enumerate(amps):
-        out[bit_reverse(little_endian_index, width)] = amp
-    return out
 
 
 def qae_y_band_from_similarity_threshold(
@@ -105,19 +83,123 @@ def qae_y_band_from_similarity_threshold(
     return y_low, y_high
 
 
+def build_prefix_probability_masses(
+    probabilities: Dict[int, float],
+    data_bits: int,
+) -> tuple[dict[tuple[int, int], float], list[set[int]]]:
+    """
+    Compute prefix probability masses and active prefixes for the binary
+    state-preparation tree.
+
+    A key in ``masses`` is ``(depth, prefix)``, where ``depth`` is the number of
+    most-significant bits in the prefix. For every nonzero basis index, we add
+    its probability mass to all of its ancestors in the binary tree.
+
+    ``active_by_depth[depth]`` stores exactly the prefixes that appear at that
+    depth. Keeping this list avoids repeatedly scanning the whole ``masses``
+    dictionary inside ``build_sparse_preparation_schedule``. If the sparse
+    support size is s and the padded basis dimension is M, this preprocessing
+    costs O(s log M).
+    """
+    masses: dict[tuple[int, int], float] = {}
+    active_by_depth: list[set[int]] = [set() for _ in range(data_bits + 1)]
+
+    for idx, prob in probabilities.items():
+        for depth in range(data_bits + 1):
+            if depth == 0:
+                prefix = 0
+            else:
+                prefix = idx >> (data_bits - depth)
+            key = (depth, prefix)
+            masses[key] = masses.get(key, 0.0) + prob
+            active_by_depth[depth].add(prefix)
+
+    return masses, active_by_depth
+
+
+def build_sparse_preparation_schedule(
+    probabilities: Dict[int, float],
+    data_bits: int,
+    *,
+    angle_tol: float = 1e-12,
+) -> tuple[list[int], list[int], list[int], list[float]]:
+    """
+    Build the controlled-rotation schedule used by Q# to prepare a sparse
+    empirical k-mer state from nonzero probabilities only.
+
+    The target state is sum_x sqrt(P[x]) |x>, where x is the global observed
+    k-mer index. Prefixes are expressed from most-significant bit to match the
+    Q# sparse preparation routine; Q# maps them onto its little-endian register.
+
+    This implementation uses cached prefix probability masses and active-prefix
+    sets grouped by depth. If a sequence has sparse support size s and padded
+    basis dimension M, schedule construction costs O(s log M) instead of the
+    more direct O(s^2 log M) repeated-scan construction, and avoids an extra
+    factor from repeatedly scanning the mass dictionary at each tree depth.
+    """
+    if data_bits <= 0:
+        raise ValueError("data_bits must be positive.")
+
+    probabilities = {idx: float(prob) for idx, prob in probabilities.items() if prob > 0.0}
+    if not probabilities:
+        raise ValueError("Cannot prepare an empty sparse state.")
+
+    total = sum(probabilities.values())
+    if total <= 0.0:
+        raise ValueError("Sparse probabilities must have positive total mass.")
+    probabilities = {idx: prob / total for idx, prob in probabilities.items()}
+
+    max_index = max(probabilities)
+    if max_index >= (1 << data_bits):
+        raise ValueError("data_bits is too small for the largest sparse index.")
+
+    masses, active_by_depth = build_prefix_probability_masses(
+        probabilities,
+        data_bits,
+    )
+
+    prefix_lens: list[int] = []
+    prefixes: list[int] = []
+    target_bits_from_msb: list[int] = [] # msb: most significant bit
+    angles: list[float] = []
+
+    for depth in range(data_bits):
+        # active_prefixes = sorted(active_by_depth[depth])
+        active_prefixes = active_by_depth[depth]
+        for prefix in active_prefixes:
+            mass0 = masses.get((depth + 1, prefix << 1), 0.0)
+            mass1 = masses.get((depth + 1, (prefix << 1) | 1), 0.0)
+            total_mass = mass0 + mass1
+            if total_mass <= 0.0:
+                continue
+
+            ratio1 = max(0.0, min(1.0, mass1 / total_mass))
+            theta = 2.0 * math.asin(math.sqrt(ratio1))
+
+            if abs(theta) > angle_tol:
+                prefix_lens.append(depth)
+                prefixes.append(prefix)
+                target_bits_from_msb.append(depth)
+                angles.append(theta)
+                # So these 4 lists have the same length, they together represent the schedule of controlled rotations: 
+                # at each step, we apply a rotation of angle `theta` to the target bit at position `depth` from the MSB, controlled on the prefix of length `depth` being equal to `prefix`.
+
+    return prefix_lens, prefixes, target_bits_from_msb, angles
+
+
 @dataclass
 class ClassicalStateLibrary:
     """
-    The main classical-side library class of preprocessed k-mer amplitude states.
+    Classical-side library of preprocessed sparse k-mer distributions.
 
-    This object stores the observed k-mer basis, 
-    the amplitude-encoded sequence states, todo
-    and exact classical overlap routines used for verification and for supplying classical data to the Q# indexed-loading oracle. todo
-
-    The use of dataclass is just for initialization convenience, 
-    and the __post_init__ method does all the heavy lifting of preprocessing and validation.
+    The library stores the global observed k-mer basis, sparse probability
+    dictionaries, sparse amplitude dictionaries, and exact sparse-overlap
+    routines used for validation and threshold updates.  It deliberately avoids
+    storing one dense length-M distribution or amplitude vector per sequence;
+    this keeps the preprocessing/storage cost aligned with the sparse state
+    preparation schedules used by the Q# circuit.
     """
-    
+
     sequences: Sequence[str]
     k: int
 
@@ -129,28 +211,36 @@ class ClassicalStateLibrary:
         self.kmer_to_index = {kmer: idx for idx, kmer in enumerate(self.basis_kmers)}
         self.observed_kmer_count = len(self.basis_kmers)
 
-        self.distributions: List[np.ndarray] = []
-        self.states: List[np.ndarray] = []
+        # Q# data registers use a power-of-two padded dimension.
+        self.data_bits = ceil_log2(self.observed_kmer_count)
+        self.state_dimension = 1 << self.data_bits
+
+        # Sparse probability and amplitude dictionaries.  The keys are indices
+        # in the global observed k-mer basis; probabilities for absent k-mers are
+        # implicitly zero.
+        self.distributions: List[Dict[int, float]] = []
+        self.states: List[Dict[int, float]] = []
         for seq in self.sequences:
             counts = seq_to_kmer_counts(seq, self.k)
             total = sum(counts.values())
             if total <= 0:
                 raise ValueError("Empty k-mer count table.")
-            p = np.zeros(self.observed_kmer_count, dtype=float)
-            for kmer, count in counts.items():
-                p[self.kmer_to_index[kmer]] = count / total
-            padded_dimension = 1 << math.ceil(math.log2(len(p)))
-            phi = np.zeros(padded_dimension, dtype=float)
-            phi[: len(p)] = np.sqrt(p)
-            self.distributions.append(p)
-            self.states.append(phi)
 
-        self.state_dimension = len(self.states[0])
+            prob_dict: Dict[int, float] = {}
+            amp_dict: Dict[int, float] = {}
+            for kmer, count in counts.items():
+                idx = self.kmer_to_index[kmer]
+                prob = count / total
+                prob_dict[idx] = prob
+                amp_dict[idx] = math.sqrt(prob)
+
+            self.distributions.append(prob_dict)
+            self.states.append(amp_dict)
+
         # the number of qubits / binary bits needed to represent a sequence index todo when used
         self.seq_bits = ceil_log2(self.num_sequences())
         self._pairs: List[Pair] = pair_list(self.num_sequences())
         self._pair_position = {pair: idx for idx, pair in enumerate(self._pairs)}
-        print(f"self._pair_position: {self._pair_position}\n")
 
     def num_sequences(self) -> int:
         return len(self.sequences)
@@ -166,7 +256,12 @@ class ClassicalStateLibrary:
 
     def pair_overlap_exact(self, pair: Pair) -> float:
         i, j = pair
-        return float(np.dot(self.states[i], self.states[j]))
+        left = self.states[i]
+        right = self.states[j]
+        # Iterate over the smaller sparse support.
+        if len(left) > len(right):
+            left, right = right, left
+        return float(sum(amp * right.get(idx, 0.0) for idx, amp in left.items()))
 
     # todo why need this
     def combined_state_index(self, pair: Pair) -> int:
@@ -188,23 +283,26 @@ class ClassicalStateLibrary:
         return None
 
 
-def uniform_prefix_index_amplitudes(lib: ClassicalStateLibrary) -> np.ndarray:
-    """
-    Prepare a uniform state over sequence indices 0, ..., N-1 in a padded
-    ceil(log2 N)-qubit register.
+def sparse_schedule_inputs(
+    lib: ClassicalStateLibrary,
+) -> tuple[list[list[int]], list[list[int]], list[list[int]], list[list[float]]]:
+    prefix_lens_all: list[list[int]] = []
+    prefixes_all: list[list[int]] = []
+    target_bits_all: list[list[int]] = []
+    angles_all: list[list[float]] = []
 
-    Two copies of this vector are used in Q# to prepare the ordered rectangle
-    R = {0, ..., N-1} x {0, ..., N-1}.  This keeps pair-register preparation at
-    O(N) rather than constructing a single O(N^2)-length pair-state vector.
-    todo verify
-    """
-    size = 1 << lib.seq_bits
-    amps = np.zeros(size, dtype=float)
-    n = lib.num_sequences()
-    if n <= 0:
-        raise ValueError("Need at least one sequence.")
-    amps[:n] = 1.0 / math.sqrt(n) # the key point
-    return amps
+    for distribution in lib.distributions:
+        # distribution is already sparse: {basis_index: probability}.
+        prefix_lens, prefixes, target_bits, angles = build_sparse_preparation_schedule(
+            distribution,
+            lib.data_bits,
+        )
+        prefix_lens_all.append(prefix_lens)
+        prefixes_all.append(prefixes)
+        target_bits_all.append(target_bits)
+        angles_all.append(angles)
+
+    return prefix_lens_all, prefixes_all, target_bits_all, angles_all
 
 
 def ensure_qsharp_initialized() -> None:
@@ -226,15 +324,23 @@ def ensure_qsharp_initialized() -> None:
     _QSHARP_READY = True
 
 
-def qsharp_inputs(lib: ClassicalStateLibrary) -> tuple[list[float], list[list[float]]]:
+def qsharp_inputs(
+    lib: ClassicalStateLibrary,
+) -> tuple[list[list[int]], list[list[int]], list[list[int]], list[list[float]], int]:
     '''
-    Prepare the index_amplitudes which is the length-O(N) vector of amplitudes for the prefix-uniform index states, and the sequence_states which is the list of length-N amplitude vectors for each sequence, to be passed into the Q# search circuit as inputs for state preparation.
+    Prepare the sparse per-sequence rotation schedules passed into the Q#
+    search circuit.  The pair-index register width is inferred inside Q# from
+    Length(anglesAll), so we no longer construct or pass a dense index-amplitude
+    vector.
     '''
-    index_amplitudes = little_endian_amplitudes_for_prepare_pure_state(
-        uniform_prefix_index_amplitudes(lib)
-    ).tolist()
-    sequence_states = [state.tolist() for state in lib.states]
-    return index_amplitudes, sequence_states
+    prefix_lens_all, prefixes_all, target_bits_all, angles_all = sparse_schedule_inputs(lib)
+    return (
+        prefix_lens_all,
+        prefixes_all,
+        target_bits_all,
+        angles_all,
+        lib.data_bits,
+    )
 
 
 def measure_pair_after_search(
@@ -252,14 +358,23 @@ def measure_pair_after_search(
     from qsharp.code.Nadleeh import MeasureIndexedIJAfterSearch  # type: ignore
 
     qsharp = _qsharp_mod
-    index_amplitudes, sequence_states = qsharp_inputs(lib)
+    (
+        prefix_lens_all,
+        prefixes_all,
+        target_bits_all,
+        angles_all,
+        data_bits,
+    ) = qsharp_inputs(lib)
     y_low, y_high = qae_y_band_from_similarity_threshold(similarity_threshold, eval_qubits)
 
     results = qsharp.run(
         MeasureIndexedIJAfterSearch,
         shots,
-        index_amplitudes,
-        sequence_states,
+        prefix_lens_all,
+        prefixes_all,
+        target_bits_all,
+        angles_all,
+        data_bits,
         eval_qubits,
         y_low,
         y_high,
@@ -300,13 +415,13 @@ def ordered_search_space_size(lib: ClassicalStateLibrary) -> int:
     return lib.num_sequences() * lib.num_sequences()
 
 
-# todo understand
+# todo set coefficient
 def durr_hoyer_time_budget(search_space_size: int) -> int:
     lg = math.log2(max(2, search_space_size))
     return max(1, math.ceil(22.5 * math.sqrt(search_space_size) + 1.4 * (lg ** 2)))
 
 
-# todo why
+# = N
 def bbht_grover_cap(search_space_size: int) -> int:
     return max(1, math.ceil(math.sqrt(max(1, search_space_size))))
 
@@ -528,45 +643,44 @@ def durr_hoyer_bbht_max_search(
     }
 
 
-# Repeat the Durr-Hoyer + BBHT maximum search multiple times with different seeds, and return the best result.
-# To be used in the future.
-def repeat_durr_hoyer_bbht_max_search(
-    lib: ClassicalStateLibrary,
-    eval_qubits: int,
-    *,
-    repetitions: int = 3,
-    seed: int = 0,
-    total_budget: Optional[int] = None,
-    lambda_growth: float = 6.0 / 5.0,
-) -> Dict[str, object]:
-    if repetitions <= 0:
-        raise ValueError("repetitions must be positive.")
+# (UnBBHTly) Repeat the Durr-Hoyer + BBHT maximum search multiple times with different seeds, and return the best result.
+# def repeat_durr_hoyer_bbht_max_search(
+#     lib: ClassicalStateLibrary,
+#     eval_qubits: int,
+#     *,
+#     repetitions: int = 3,
+#     seed: int = 0,
+#     total_budget: Optional[int] = None,
+#     lambda_growth: float = 6.0 / 5.0,
+# ) -> Dict[str, object]:
+#     if repetitions <= 0:
+#         raise ValueError("repetitions must be positive.")
 
-    runs = []
-    best_run = None
-    best_score = -1.0
+#     runs = []
+#     best_run = None
+#     best_score = -1.0
 
-    for rep in range(repetitions):
-        run = durr_hoyer_bbht_max_search(
-            lib=lib,
-            eval_qubits=eval_qubits,
-            seed=seed + rep,
-            total_budget=total_budget,
-            lambda_growth=lambda_growth,
-        )
-        runs.append(run)
-        if run["best_score"] > best_score:
-            best_score = float(run["best_score"])
-            best_run = run
+#     for rep in range(repetitions):
+#         run = durr_hoyer_bbht_max_search(
+#             lib=lib,
+#             eval_qubits=eval_qubits,
+#             seed=seed + rep,
+#             total_budget=total_budget,
+#             lambda_growth=lambda_growth,
+#         )
+#         runs.append(run)
+#         if run["best_score"] > best_score:
+#             best_score = float(run["best_score"])
+#             best_run = run
 
-    if best_run is None:
-        raise RuntimeError("No run was produced.")
+#     if best_run is None:
+#         raise RuntimeError("No run was produced.")
 
-    return {
-        "best_run": best_run,
-        "runs": runs,
-        "repetitions": repetitions,
-    }
+#     return {
+#         "best_run": best_run,
+#         "runs": runs,
+#         "repetitions": repetitions,
+#     }
 
 
 def demo_durr_hoyer_bbht_max_search() -> None:
@@ -589,7 +703,7 @@ def demo_durr_hoyer_bbht_max_search() -> None:
         "ACGTC",
         "GGGGA",
     ]
-    k = 3
+    k = 2
     print("Input sequences:")
     for seq in sequences:
         print(f"{seq}")
