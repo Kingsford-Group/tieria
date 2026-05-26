@@ -7,13 +7,19 @@ import json
 import math
 import random
 import statistics
+import sys
 import time
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
+SCRIPT_DIR = Path(__file__).resolve().parent
+VIRTUE_DIR = SCRIPT_DIR.parent
+if str(VIRTUE_DIR) not in sys.path:
+    sys.path.insert(0, str(VIRTUE_DIR))
+
 from virtue import ClassicalStateLibrary, exact_best_pair, qae_y_band_from_similarity_threshold, qsharp_inputs
 
-RESOURCE_PROJECT_ROOT = Path(__file__).resolve().parent / "qsharp_resource"
+RESOURCE_PROJECT_ROOT = VIRTUE_DIR / "qsharp_resource"
 DNA_ALPHABET = "ACGT"
 
 
@@ -271,7 +277,7 @@ def write_csv(path: Path, rows: list[dict[str, Any]]) -> None:
 
 def main() -> None:
     parser = argparse.ArgumentParser(description="Run qsharp.logical_counts and optionally qsharp.estimate on TIERIA circuits.")
-    parser.add_argument("--params-file", type=Path, default=Path("selected_params.txt"))
+    parser.add_argument("--params-file", type=Path, default=SCRIPT_DIR / "selected_params.txt")
     parser.add_argument("--ks", default=None)
     parser.add_argument("--lengths", default=None)
     parser.add_argument("--num-sequences", default=None)
@@ -280,7 +286,7 @@ def main() -> None:
     parser.add_argument("--eval-qubits", default="3")
     parser.add_argument("--grover-iters", default="0,1,2,4")
     parser.add_argument("--seed", type=int, default=12345)
-    parser.add_argument("--output-dir", type=Path, default=Path("qsharp_estimates_out"))
+    parser.add_argument("--output-dir", type=Path, default=SCRIPT_DIR / "outputs" / "qsharp_estimates_out")
     parser.add_argument("--run-estimate", action="store_true")
     parser.add_argument("--target-profile", default="Base")
     parser.add_argument("--estimator-params-json", default=None)

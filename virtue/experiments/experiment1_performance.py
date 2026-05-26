@@ -8,11 +8,17 @@ import json
 import math
 import random
 import statistics
+import sys
 import time
 from contextlib import redirect_stdout
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Dict, List, Optional, Sequence, Tuple
+
+SCRIPT_DIR = Path(__file__).resolve().parent
+VIRTUE_DIR = SCRIPT_DIR.parent
+if str(VIRTUE_DIR) not in sys.path:
+    sys.path.insert(0, str(VIRTUE_DIR))
 
 import virtue as virtue_main
 
@@ -517,7 +523,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--ks", type=parse_int_list, default=[2, 3])
     parser.add_argument("--lengths", type=parse_int_list, default=[5, 8])
     parser.add_argument("--num-sequences", type=parse_int_list, default=[3, 4])
-    parser.add_argument("--params-file", type=Path, default=Path("selected_params.txt"))
+    parser.add_argument("--params-file", type=Path, default=SCRIPT_DIR / "selected_params.txt")
     parser.add_argument("--use-cartesian", action="store_true", help="Use Cartesian product instead of --params-file.")
     parser.add_argument("--trials", type=int, default=5)
     parser.add_argument("--seed", type=int, default=12345)
@@ -530,7 +536,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--quiet-library", action="store_true", default=True)
     parser.add_argument("--warmup", action="store_true")
     parser.add_argument("--flush-every-trial", action="store_true")
-    parser.add_argument("--output-dir", type=Path, default=Path("qsharp_correctness_selected_out"))
+    parser.add_argument("--output-dir", type=Path, default=SCRIPT_DIR / "outputs" / "qsharp_correctness_selected_out")
     return parser.parse_args()
 
 
